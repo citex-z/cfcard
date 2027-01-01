@@ -37,3 +37,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_bindings_app ON bindings(app_id);
 CREATE INDEX IF NOT EXISTS idx_bindings_key ON bindings(app_id, card_key);
+-- 卡密列表按设备号搜索、概览按到期日统计，都靠这两个索引避免全表扫描
+CREATE INDEX IF NOT EXISTS idx_bindings_device ON bindings(device_id);
+CREATE INDEX IF NOT EXISTS idx_bindings_expiry ON bindings(expiry_date);
+CREATE INDEX IF NOT EXISTS idx_tokens_expires ON api_tokens(expires_at);
