@@ -8,6 +8,7 @@
  *
  * 接口：
  *   POST /api/verify    卡密验证/绑定
+ *   POST /api/heartbeat 校验已有绑定，不创建绑定
  *   POST /api/check     APK 签名校验
  *   GET  /api/notice    应用公告
  *   POST /api/admin     管理接口（act 分发）
@@ -54,7 +55,7 @@ async function formOf(request) {
   return { get: k => (k in map ? map[k] : null) };
 }
 
-async function handleVerify(request, env) {
+async function handleVerify(request, env, allowBind = true) {
   await ensureSchema(env);
   const form = await formOf(request);
   if (!form) return json({ status: "error", message: "请求格式错误" });
@@ -63,22 +64,42 @@ async function handleVerify(request, env) {
   const device_id = (form.get("device_id") || "").trim();
 
   if (!app_id) return json({ status: "error", message: "缺少应用ID" });
-  const app = await DB(env).prepare("SELECT status FROM apps WHERE app_id = ?").bind(app_id).first();
-  if (!app) return json({ status: "error", message: "应用不存在" });
-  if (app.status === 0) return json({ status: "error", message: "应用已被封禁" });
-
-  const card = await DB(env).prepare(
-    "SELECT device_id, banned, expiry_date FROM bindings WHERE card_key = ? AND app_id = ?"
-  ).bind(card_key, app_id).first();
-  if (!card) return json({ status: "error", message: "卡密不存在" });
-  if (card.banned === 1) return json({ status: "error", message: "卡密已被封禁" });
-  if (card.expiry_date < today()) return json({ status: "error", message: "卡密已过期" });
+  if (!device_id) return json({ status: "error", message: "缺少设备ID" });
+  const db = DB(env);
+  const date = today();
+  const readState = () => db.prepare(`
+    SELECT a.status AS app_status, b.id, b.device_id, b.banned, b.expiry_date
+      FROM apps a LEFT JOIN bindings b ON b.app_id = a.app_id AND b.card_key = ?
+     WHERE a.app_id = ? ORDER BY b.id LIMIT 1
+  `).bind(card_key, app_id).first();
+  const statusError = row => {
+    if (!row) return "应用不存在";
+    if (row.app_status === 0) return "应用已被封禁";
+    if (row.id == null) return "卡密不存在";
+    if (row.banned === 1) return "卡密已被封禁";
+    if (row.expiry_date < date) return "卡密已过期";
+    return null;
+  };
+  let card = await readState();
+  let error = statusError(card);
+  if (error) return json({ status: "error", message: error });
 
   if (!card.device_id) {
-    await DB(env).prepare(
-      "UPDATE bindings SET device_id = ?, bind_date = ? WHERE card_key = ? AND app_id = ?"
-    ).bind(device_id, nowIso(), card_key, app_id).run();
-    return json({ status: "success", message: "卡密绑定成功", expiry_date: card.expiry_date });
+    if (!allowBind) return json({ status: "error", message: "卡密未绑定，请重新验证" });
+    // 以数据库的条件更新为准，避免两个首次请求互相覆盖。
+    const bound = await db.prepare(`
+      UPDATE bindings SET device_id = ?, bind_date = ?
+       WHERE id = ? AND app_id = ? AND card_key = ?
+         AND COALESCE(device_id, '') = '' AND COALESCE(banned, 0) != 1
+         AND expiry_date >= ?
+         AND EXISTS (SELECT 1 FROM apps WHERE app_id = bindings.app_id AND COALESCE(status, 1) != 0)
+       RETURNING expiry_date
+    `).bind(device_id, nowIso(), card.id, app_id, card_key, date).first();
+    if (bound) return json({ status: "success", message: "卡密绑定成功", expiry_date: bound.expiry_date });
+    card = await readState();
+    error = statusError(card);
+    if (error) return json({ status: "error", message: error });
+    if (!card.device_id) return json({ status: "error", message: "卡密状态已变化，请重试" });
   }
   if (card.device_id === device_id) {
     return json({ status: "success", message: "验证成功", expiry_date: card.expiry_date });
@@ -289,25 +310,31 @@ async function generateCards(env, appId, expiryRaw, qty) {
   if (!/^\d{8}$/.test(digits)) return json({ ok: false, msg: "到期时间格式应为 YYYYMMDD（例如 20261231）" });
   const exp = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
 
-  // 内存判重：一次取回该应用已有卡密，避免每张卡都 SELECT 往返
-  const existing = new Set(
-    ((await DB(env).prepare("SELECT card_key FROM bindings WHERE app_id = ?").bind(appId).all()).results || [])
-      .map(r => r.card_key)
-  );
-  const keys = [];
-  for (let i = 0; i < qty; i++) {
-    let ck = generateCardKey();
-    for (let t = 0; t < 5 && existing.has(ck); t++) ck = generateCardKey();
-    existing.add(ck);
-    keys.push(ck);
+  // 三个绑定参数；整批无冲突时才写入，不把历史卡密拉回应用层。
+  const db = DB(env);
+  const insert = db.prepare(`
+    WITH input(app_id, expiry_date, keys_json) AS (VALUES (?, ?, ?)),
+         candidates(card_key) AS (SELECT value FROM input, json_each(keys_json))
+    INSERT INTO bindings (app_id, card_key, expiry_date)
+    SELECT app_id, card_key, expiry_date FROM input CROSS JOIN candidates
+     WHERE EXISTS (SELECT 1 FROM apps a WHERE a.app_id = input.app_id)
+       AND NOT EXISTS (
+         SELECT 1 FROM candidates c JOIN bindings b ON b.card_key = c.card_key
+          WHERE b.app_id = input.app_id
+       )
+    RETURNING card_key
+  `);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const candidates = new Set();
+    for (let i = 0; i < qty * 2 && candidates.size < qty; i++) candidates.add(generateCardKey());
+    if (candidates.size !== qty) continue;
+    const { results = [] } = await insert.bind(appId, exp, JSON.stringify([...candidates])).all();
+    if (results.length === qty) {
+      const keys = results.map(row => row.card_key);
+      return json({ ok: true, keys, msg: `成功生成 ${keys.length} 张卡密` });
+    }
   }
-  // 一条多值 INSERT 写完（不用 batch()：Cloudflare 打包会丢掉 batch 里的 sql 字段）
-  const values = keys.map(() => "(?, ?, ?)").join(",");
-  const args = [];
-  for (const k of keys) args.push(appId, k, exp);
-  await DB(env).prepare("INSERT INTO bindings (app_id, card_key, expiry_date) VALUES " + values)
-    .bind(...args).run();
-  return json({ ok: true, keys, msg: `成功生成 ${keys.length} 张卡密` });
+  return json({ ok: false, msg: "生成失败，请重试" });
 }
 
 async function setCardBanned(env, appId, cardKey, banned) {
@@ -375,7 +402,7 @@ async function checkTokenHash(env, tokenHash) {
 
 /* ============================== 入口 ============================== */
 
-const BUILD_VERSION = "v7-20261122";
+const BUILD_VERSION = "v8-heartbeat";
 
 /*
  * 出错时也返回 HTTP 200，只把错误放进 JSON body：旧的 PHP 后端一直是这个行为，
@@ -395,6 +422,7 @@ async function guard(env, fn) {
 export async function onRequestPost({ request, env }) {
   const path = new URL(request.url).pathname;
   if (path === "/api/verify") return guard(env, () => handleVerify(request, env));
+  if (path === "/api/heartbeat") return guard(env, () => handleVerify(request, env, false));
   if (path === "/api/check") return guard(env, () => handleCheck(request, env));
   if (path === "/api/admin") return guard(env, () => handleAdmin(request, env));
   return json({ ok: false, msg: "未知接口：" + path, error: "NOT_FOUND" });
