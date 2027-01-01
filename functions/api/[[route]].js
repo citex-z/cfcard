@@ -147,12 +147,14 @@ async function handleAdmin(request, env) {
     return json({ ok: true, token, username: u });
   }
 
-  const username = await checkToken(env, get("token"));
+  const rawToken = get("token");
+  const tokenHash = rawToken ? await sha256Hex(rawToken) : "";
+  const username = await checkTokenHash(env, tokenHash);
   if (!username) return json({ ok: false, msg: "登录已失效，请重新登录" });
 
   switch (act) {
     case "logout": {
-      await DB(env).prepare("DELETE FROM api_tokens WHERE token_hash = ?").bind(await sha256Hex(get("token"))).run();
+      await DB(env).prepare("DELETE FROM api_tokens WHERE token_hash = ?").bind(tokenHash).run();
       return json({ ok: true });
     }
     case "ping":
@@ -183,14 +185,22 @@ async function handleAdmin(request, env) {
 
 async function overview(env, username) {
   const t = today();
-  const one = async sql => Number((await DB(env).prepare(sql).first())["c"] || 0);
+  // 一次扫描出全部统计（原来 6 次 COUNT 各自扫一遍表）
+  const row = await DB(env).prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM apps) AS apps,
+       (SELECT COUNT(*) FROM apps WHERE status = 0) AS apps_banned,
+       COUNT(*) AS cards,
+       SUM(CASE WHEN device_id != '' THEN 1 ELSE 0 END) AS bound,
+       SUM(CASE WHEN expiry_date < ? THEN 1 ELSE 0 END) AS expired,
+       SUM(CASE WHEN banned = 1 THEN 1 ELSE 0 END) AS cards_banned
+     FROM bindings`
+  ).bind(t).first();
+  const n = v => Number(v || 0);
   const stats = {
-    apps: await one("SELECT COUNT(*) c FROM apps"),
-    apps_banned: await one("SELECT COUNT(*) c FROM apps WHERE status = 0"),
-    cards: await one("SELECT COUNT(*) c FROM bindings"),
-    bound: await one("SELECT COUNT(*) c FROM bindings WHERE device_id != ''"),
-    expired: await one(`SELECT COUNT(*) c FROM bindings WHERE expiry_date < '${t}'`),
-    cards_banned: await one("SELECT COUNT(*) c FROM bindings WHERE banned = 1"),
+    apps: n(row.apps), apps_banned: n(row.apps_banned),
+    cards: n(row.cards), bound: n(row.bound),
+    expired: n(row.expired), cards_banned: n(row.cards_banned),
   };
   stats.unbound = stats.cards - stats.bound;
   const recent = await DB(env).prepare(
@@ -213,12 +223,12 @@ async function listApps(env) {
 
 async function createApp(env, name) {
   if (!name) return json({ ok: false, msg: "应用名不能为空" });
+  // 一次性取出现有 app_id 做内存判重，避免逐条 SELECT 往返
+  const existing = new Set(
+    ((await DB(env).prepare("SELECT app_id FROM apps").all()).results || []).map(r => r.app_id)
+  );
   let appId = generateAppId();
-  for (let i = 0; i < 20; i++) {
-    const e = await DB(env).prepare("SELECT 1 FROM apps WHERE app_id = ?").bind(appId).first();
-    if (!e) break;
-    appId = generateAppId();
-  }
+  for (let i = 0; i < 20 && existing.has(appId); i++) appId = generateAppId();
   await DB(env).prepare("INSERT INTO apps (app_id, app_name) VALUES (?, ?)").bind(appId, name).run();
   return json({ ok: true, app_id: appId, app_name: name, msg: "应用创建成功" });
 }
@@ -279,19 +289,24 @@ async function generateCards(env, appId, expiryRaw, qty) {
   if (!/^\d{8}$/.test(digits)) return json({ ok: false, msg: "到期时间格式应为 YYYYMMDD（例如 20261231）" });
   const exp = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
 
-  const stmt = DB(env).prepare("INSERT INTO bindings (app_id, card_key, expiry_date) VALUES (?, ?, ?)");
+  // 内存判重：一次取回该应用已有卡密，避免每张卡都 SELECT 往返
+  const existing = new Set(
+    ((await DB(env).prepare("SELECT card_key FROM bindings WHERE app_id = ?").bind(appId).all()).results || [])
+      .map(r => r.card_key)
+  );
   const keys = [];
   for (let i = 0; i < qty; i++) {
     let ck = generateCardKey();
-    for (let t = 0; t < 5; t++) {
-      const e = await DB(env).prepare("SELECT 1 FROM bindings WHERE card_key = ? AND app_id = ?").bind(ck, appId).first();
-      if (!e) break;
-      ck = generateCardKey();
-    }
-    await stmt.bind(appId, ck, exp).run();
+    for (let t = 0; t < 5 && existing.has(ck); t++) ck = generateCardKey();
+    existing.add(ck);
     keys.push(ck);
   }
-  if (!keys.length) return json({ ok: false, msg: "生成失败，请重试" });
+  // 一条多值 INSERT 写完（不用 batch()：Cloudflare 打包会丢掉 batch 里的 sql 字段）
+  const values = keys.map(() => "(?, ?, ?)").join(",");
+  const args = [];
+  for (const k of keys) args.push(appId, k, exp);
+  await DB(env).prepare("INSERT INTO bindings (app_id, card_key, expiry_date) VALUES " + values)
+    .bind(...args).run();
   return json({ ok: true, keys, msg: `成功生成 ${keys.length} 张卡密` });
 }
 
@@ -343,11 +358,16 @@ async function issueToken(env, username) {
 }
 async function checkToken(env, token) {
   if (!token) return null;
+  return checkTokenHash(env, await sha256Hex(token));
+}
+/** 用已算好的 token 哈希校验，省一次 sha256（handleAdmin 里 logout 也要用）。 */
+async function checkTokenHash(env, tokenHash) {
+  if (!tokenHash) return null;
   const row = await DB(env).prepare("SELECT username, expires_at FROM api_tokens WHERE token_hash = ?")
-    .bind(await sha256Hex(token)).first();
+    .bind(tokenHash).first();
   if (!row) return null;
   if (row.expires_at < Date.now()) {
-    await DB(env).prepare("DELETE FROM api_tokens WHERE token_hash = ?").bind(await sha256Hex(token)).run();
+    await DB(env).prepare("DELETE FROM api_tokens WHERE token_hash = ?").bind(tokenHash).run();
     return null;
   }
   return row.username;
@@ -355,7 +375,7 @@ async function checkToken(env, token) {
 
 /* ============================== 入口 ============================== */
 
-const BUILD_VERSION = "v6-20261121";
+const BUILD_VERSION = "v7-20261122";
 
 /*
  * 出错时也返回 HTTP 200，只把错误放进 JSON body：旧的 PHP 后端一直是这个行为，
