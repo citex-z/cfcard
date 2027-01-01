@@ -3,6 +3,7 @@
  * 复用 R2 版同一套测试场景。
  */
 import { DatabaseSync } from "node:sqlite";
+import { createHash, createHmac } from "node:crypto";
 import { onRequestPost, onRequestGet } from "./functions/api/[[route]].js";
 
 /* ---- 模拟 D1：包住 node:sqlite ---- */
@@ -14,6 +15,7 @@ function mockD1() {
       const stmt = db.prepare(sql);
       return {
         bind(...params) {
+          if (params.length > 100) throw new Error("D1 单条语句最多绑定 100 个参数");
           return {
             async first() {
               const row = stmt.get(...params);
@@ -71,7 +73,7 @@ console.log("\n[1] 管理员初始化 & 登录");
 import { hashPassword } from "./functions/lib/password.js";
 const SCHEMA = `
 CREATE TABLE admin (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));
-CREATE TABLE apps (app_id TEXT PRIMARY KEY, app_name TEXT NOT NULL, status INTEGER DEFAULT 1, notice TEXT DEFAULT '', sig_md5 TEXT DEFAULT '', sig_sha1 TEXT DEFAULT '', sig_sha256 TEXT DEFAULT '', created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE apps (app_id TEXT PRIMARY KEY, app_name TEXT NOT NULL, status INTEGER DEFAULT 1, notice TEXT DEFAULT '', sig_md5 TEXT DEFAULT '', sig_sha1 TEXT DEFAULT '', sig_sha256 TEXT DEFAULT '', secret TEXT DEFAULT '', created_at TEXT DEFAULT (datetime('now')));
 CREATE TABLE bindings (id INTEGER PRIMARY KEY AUTOINCREMENT, app_id TEXT NOT NULL DEFAULT '', card_key TEXT NOT NULL, device_id TEXT DEFAULT '', bind_date TEXT DEFAULT '', banned INTEGER DEFAULT 0, expiry_date TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));
 CREATE TABLE api_tokens (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE INDEX idx_bindings_app ON bindings(app_id);
@@ -170,6 +172,114 @@ console.log("\n[6] 封禁 / 解绑 / 改期 / 删除 / 概览 / 封应用");
   check("应用封禁后验证失败", v4.status === "error" && /封禁/.test(v4.message));
   const n = await j(await onRequestGet({ request: new Request("https://x/api/notice?app_id=" + APPID), env }));
   check("应用封禁后无公告", n.notice === "");
+}
+
+console.log("\n[7] 大批量生成与并发绑定");
+{
+  const admin = async params => j(await onRequestPost({
+    request: adminReq({ token: global.TOKEN, ...params }), env,
+  }));
+  const app = await admin({ act: "create_app", app_name: "并发回归测试" });
+  const batch = await admin({ act: "generate_cards", app_id: app.app_id,
+    expiry_date: "20991231", quantity: 100 });
+  const keys = batch.keys || [];
+  check("一次生成 100 张互不重复的卡密", batch.ok && keys.length === 100 && new Set(keys).size === 100);
+  const list = await admin({ act: "cards", app_id: app.app_id });
+  const cards = list.cards || [];
+  const stored = new Set(cards.map(row => row.card_key));
+  check("100 张卡密全部入库", cards.length === 100 && keys.length === 100 && keys.every(key => stored.has(key)));
+
+  const verify = async (device_id, card_key = keys[0]) => j(await onRequestPost({
+    request: clientReq("/api/verify", { app_id: app.app_id, card_key, device_id }), env,
+  }));
+  const devices = ["RACE-A", "RACE-B"];
+  const results = await Promise.all(devices.map(device => verify(device)));
+  const winners = results.map((row, i) => row.status === "success" ? i : -1).filter(i => i >= 0);
+  check("两个设备并发首次绑定时恰好一个成功", winners.length === 1 &&
+    results[winners[0]].message === "卡密绑定成功" && /其他设备/.test(results[1 - winners[0]].message));
+  const final = await admin({ act: "cards", app_id: app.app_id, keyword: keys[0] });
+  check("数据库最终绑定设备与成功方一致", winners.length === 1 &&
+    final.cards?.find(row => row.card_key === keys[0])?.device_id === devices[winners[0]]);
+  check("空设备 ID 不占用新卡密", (await verify(" ", keys[1])).message === "缺少设备ID");
+}
+
+console.log("\n[8] 心跳只校验，不绑定");
+{
+  const admin = async params => j(await onRequestPost({ request: adminReq({ token: global.TOKEN, ...params }), env }));
+  const app = await admin({ act: "create_app", app_name: "心跳回归测试" });
+  const app_id = app.app_id;
+  const batch = await admin({ act: "generate_cards", app_id, expiry_date: "20991231", quantity: 2 });
+  const [card_key, second] = batch.keys;
+  const request = async (path, device_id, key = card_key) => j(await onRequestPost({
+    request: clientReq(path, { app_id, card_key: key, device_id }), env,
+  }));
+  const heart = device => request("/api/heartbeat", device);
+  check("未绑定卡不能通过心跳", (await heart("DEV-A")).message === "卡密未绑定，请重新验证");
+  check("心跳未占用卡，首次验证仍能绑定", (await request("/api/verify", "DEV-B")).message === "卡密绑定成功");
+  const valid = await heart("DEV-B");
+  check("已绑定设备心跳通过并返回到期日", valid.status === "success" && valid.expiry_date === "2099-12-31");
+  check("其他设备心跳被拒", (await heart("DEV-A")).message === "该卡密已绑定到其他设备");
+  check("缺少设备号时心跳被拒", (await heart(" ")).message === "缺少设备ID");
+  check("一卡一机不限制同一设备绑定另一张卡", (await request("/api/verify", "DEV-B", second)).status === "success");
+  await admin({ act: "ban_card", app_id, card_key });
+  check("卡密封禁后下一次心跳被拒", (await heart("DEV-B")).message === "卡密已被封禁");
+  await admin({ act: "unban_card", app_id, card_key });
+  await admin({ act: "update_expiry", app_id, card_key, new_expiry: "20200101" });
+  check("过期卡密心跳被拒", (await heart("DEV-B")).message === "卡密已过期");
+  await admin({ act: "update_expiry", app_id, card_key, new_expiry: "20991231" });
+  await admin({ act: "unbind_card", app_id, card_key });
+  check("管理员解绑后心跳不能恢复绑定", (await heart("DEV-B")).message === "卡密未绑定，请重新验证");
+  await request("/api/verify", "DEV-B");
+  await admin({ act: "ban_app", app_id });
+  check("应用封禁后心跳被拒", (await heart("DEV-B")).message === "应用已被封禁");
+}
+
+console.log("\n[9] 日期校验与创建应用重试");
+{
+  const admin = async params => j(await onRequestPost({ request: adminReq({ token: global.TOKEN, ...params }), env }));
+  const app = await admin({ act: "create_app", app_name: "日期校验测试" });
+  const app_id = app.app_id;
+  const bad = await admin({ act: "generate_cards", app_id, expiry_date: "20261399", quantity: 1 });
+  check("不存在的日期（13 月 99 日）被拒绝", bad.ok === false && /日期/.test(bad.msg));
+  const leap = await admin({ act: "generate_cards", app_id, expiry_date: "20240229", quantity: 1 });
+  check("闰日 2024-02-29 可以生成", leap.ok === true && leap.keys.length === 1);
+  const notLeap = await admin({ act: "generate_cards", app_id, expiry_date: "20230229", quantity: 1 });
+  check("非闰年 2023-02-29 被拒绝", notLeap.ok === false);
+  const formed = await admin({ act: "generate_cards", app_id, expiry_date: "2099-12-31", quantity: 1 });
+  check("带横线的日期仍可用", formed.ok === true);
+  const upd = await admin({ act: "update_expiry", app_id, card_key: formed.keys[0], new_expiry: "20990230" });
+  check("改到期时间也拒绝不存在的日期", upd.ok === false && /日期/.test(upd.msg));
+  const updOk = await admin({ act: "update_expiry", app_id, card_key: formed.keys[0], new_expiry: "20270228" });
+  check("改到期时间为合法日期", updOk.ok === true);
+  const a2 = await admin({ act: "create_app", app_name: "并发建应用 A" });
+  const a3 = await admin({ act: "create_app", app_name: "并发建应用 B" });
+  check("连续创建应用不互相覆盖", a2.ok && a3.ok && a2.app_id !== a3.app_id);
+}
+
+console.log("\n[10] /api/check 响应签名");
+{
+  const admin = async params => j(await onRequestPost({ request: adminReq({ token: global.TOKEN, ...params }), env }));
+  const checkReq = async (app_id, cert) => j(await onRequestPost({ request: clientReq("/api/check", { app_id, sig_cert: cert }), env }));
+  const app = await admin({ act: "create_app", app_name: "签名响应测试" });
+  const app_id = app.app_id;
+  const s1 = await admin({ act: "app_secret", app_id });
+  check("生成应用密钥（32 位十六进制）", s1.ok === true && /^[0-9a-f]{32}$/.test(s1.secret || ""));
+  const s2 = await admin({ act: "app_secret", app_id });
+  check("重复获取密钥保持不变", s2.secret === s1.secret);
+
+  const text = "signature-response-test";
+  const cert = Buffer.from(text).toString("base64");
+  const md5 = createHash("md5").update(text).digest("hex");
+  await admin({ act: "set_signature", app_id, sig_md5: md5 });
+  const hit = await checkReq(app_id, cert);
+  const expect = createHmac("sha256", s1.secret).update("ok|" + hit.ts + "|" + app_id).digest("hex");
+  check("ok 响应带有效 HMAC 签名", hit.status === "ok" && hit.sig === expect && hit.ts > 0);
+  check("指纹不符仍判 crack", (await checkReq(app_id, Buffer.from("other").toString("base64"))).status === "crack");
+
+  const plain = await admin({ act: "create_app", app_name: "未启用密钥的应用" });
+  await admin({ act: "set_signature", app_id: plain.app_id, sig_md5: md5 });
+  const unsigned = await checkReq(plain.app_id, cert);
+  check("未取密钥的应用不签名（兼容旧客户端）", unsigned.status === "ok" && unsigned.sig === undefined);
 }
 
 console.log(`\n===== D1 结果: ${pass} 通过, ${fail} 失败 =====`);
