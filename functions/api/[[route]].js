@@ -54,6 +54,12 @@ async function ensureSchema(env) {
   }
   // 老库补 note 列、建验证日志表（幂等）
   try {
+    await DB(env).prepare("SELECT duration_days, activated_at FROM bindings LIMIT 1").first();
+  } catch (e) {
+    try { await DB(env).prepare("ALTER TABLE bindings ADD COLUMN duration_days INTEGER DEFAULT 0").run(); } catch (e2) { }
+    try { await DB(env).prepare("ALTER TABLE bindings ADD COLUMN activated_at TEXT DEFAULT ''").run(); } catch (e2) { }
+  }
+  try {
     await DB(env).prepare("SELECT note FROM bindings LIMIT 1").first();
   } catch (e) {
     try { await DB(env).prepare("ALTER TABLE bindings ADD COLUMN note TEXT DEFAULT ''").run(); } catch (e2) { }
@@ -116,7 +122,8 @@ async function verifyCore(env, app_id, card_key, device_id, allowBind) {
   const db = DB(env);
   const date = today();
   const readState = () => db.prepare(`
-    SELECT a.status AS app_status, b.id, b.device_id, b.banned, b.expiry_date
+    SELECT a.status AS app_status, b.id, b.device_id, b.banned, b.expiry_date,
+           COALESCE(b.duration_days, 0) AS duration_days, COALESCE(b.activated_at, '') AS activated_at
       FROM apps a LEFT JOIN bindings b ON b.app_id = a.app_id AND b.card_key = ?
      WHERE a.app_id = ? ORDER BY b.id LIMIT 1
   `).bind(card_key, app_id).first();
@@ -125,7 +132,10 @@ async function verifyCore(env, app_id, card_key, device_id, allowBind) {
     if (row.app_status === 0) return "应用已被封禁";
     if (row.id == null) return "卡密不存在";
     if (row.banned === 1) return "卡密已被封禁";
-    if (row.expiry_date < date) return "卡密已过期";
+    const dur = Number(row.duration_days || 0);
+    if (dur < 0) return null;                                   // 永久卡
+    if (dur > 0 && !row.activated_at) return null;              // 时长卡未激活，还没开始计时
+    if (row.expiry_date && row.expiry_date < date) return "卡密已过期";
     return null;
   };
   let card = await readState();
@@ -135,22 +145,27 @@ async function verifyCore(env, app_id, card_key, device_id, allowBind) {
   if (!card.device_id) {
     if (!allowBind) return { status: "error", message: "卡密未绑定，请重新验证" };
     // 以数据库的条件更新为准，避免两个首次请求互相覆盖。
+    // 时长卡在首次绑定时激活并从当天起算到期日（永久卡不算）
+    const dur = Number(card.duration_days || 0);
     const bound = await db.prepare(`
-      UPDATE bindings SET device_id = ?, bind_date = ?
+      UPDATE bindings SET device_id = ?, bind_date = ?,
+        activated_at = CASE WHEN COALESCE(activated_at, '') = '' THEN ? ELSE activated_at END,
+        expiry_date = CASE WHEN COALESCE(activated_at, '') = '' AND ? > 0 THEN ? ELSE expiry_date END
        WHERE id = ? AND app_id = ? AND card_key = ?
          AND COALESCE(device_id, '') = '' AND COALESCE(banned, 0) != 1
-         AND expiry_date >= ?
+         AND (COALESCE(expiry_date, '') = '' OR expiry_date >= ?)
          AND EXISTS (SELECT 1 FROM apps WHERE app_id = bindings.app_id AND COALESCE(status, 1) != 0)
-       RETURNING expiry_date
-    `).bind(device_id, nowIso(), card.id, app_id, card_key, date).first();
-    if (bound) return { status: "success", message: "卡密绑定成功", expiry_date: bound.expiry_date };
+       RETURNING expiry_date, activated_at
+    `).bind(device_id, nowIso(), nowIso(), dur, addDays(dur > 0 ? dur : 0), card.id, app_id, card_key, date).first();
+    if (bound) return { status: "success", message: "卡密绑定成功", expiry_date: bound.expiry_date, activated_at: bound.activated_at };
     card = await readState();
     error = statusError(card);
     if (error) return { status: "error", message: error };
     if (!card.device_id) return { status: "error", message: "卡密状态已变化，请重试" };
   }
   if (card.device_id === device_id) {
-    return { status: "success", message: "验证成功", expiry_date: card.expiry_date };
+    return { status: "success", message: "验证成功", expiry_date: card.expiry_date,
+             activated_at: card.activated_at };
   }
   return { status: "error", message: "该卡密已绑定到其他设备" };
 }
@@ -256,7 +271,8 @@ async function handleAdmin(request, env) {
 
     case "cards": return await listCards(env, get("app_id"), get("keyword"), parseInt(get("limit") || "200", 10));
     case "generate_cards": return await generateCards(env, get("app_id"), get("expiry_date"),
-        parseInt(get("quantity"), 10), parseInt(get("duration_days"), 10) || 0, get("note"));
+        parseInt(get("quantity"), 10), parseInt(get("duration_days"), 10) || 0, get("note"),
+        get("card_type"));
     case "ban_card": return await setCardBanned(env, get("app_id"), get("card_key"), 1);
     case "unban_card": return await setCardBanned(env, get("app_id"), get("card_key"), 0);
     case "unbind_card": return await unbindCard(env, get("app_id"), get("card_key"));
@@ -364,7 +380,9 @@ async function setSignature(env, appId, md5v, sha1, sha256) {
 
 async function listCards(env, appId, keyword, limit) {
   if (!limit || limit <= 0 || limit > 1000) limit = 200;
-  let sql = "SELECT app_id, card_key, device_id, bind_date, banned, expiry_date, note FROM bindings WHERE 1=1";
+  let sql = "SELECT app_id, card_key, device_id, bind_date, banned, expiry_date, note,"
+          + " COALESCE(duration_days, 0) AS duration_days, COALESCE(activated_at, '') AS activated_at"
+          + " FROM bindings WHERE 1=1";
   const args = [];
   if (appId) { sql += " AND app_id = ?"; args.push(appId); }
   if (keyword) {
@@ -377,19 +395,27 @@ async function listCards(env, appId, keyword, limit) {
   return json({ ok: true, cards: r.results || [] });
 }
 
-async function generateCards(env, appId, expiryRaw, qty, durationDays, note) {
+async function generateCards(env, appId, expiryRaw, qty, durationDays, note, cardType) {
   if (!appId) return json({ ok: false, msg: "请先选择应用" });
   if (!(await DB(env).prepare("SELECT 1 FROM apps WHERE app_id = ?").bind(appId).first()))
     return json({ ok: false, msg: "应用不存在" });
   if (!(qty > 0 && qty <= 100)) return json({ ok: false, msg: "生成数量需在 1~100 之间" });
-  // 两种模式：按时长（7/30/90/365…天）或按到期日
-  let exp;
-  if (durationDays && durationDays > 0) {
+  // 卡密类型：day/week/month/year/permanent，或自定义天数，或直接指定到期日
+  const TYPE_DAYS = { day: 1, week: 7, month: 30, year: 365 };
+  let dur = 0, exp = "";
+  if (cardType === "permanent") {
+    dur = -1;
+    exp = "9999-12-31";
+  } else if (TYPE_DAYS[cardType]) {
+    dur = TYPE_DAYS[cardType];
+    exp = "";                       // 激活时才算到期日
+  } else if (durationDays && durationDays > 0) {
     if (durationDays > 3650) return json({ ok: false, msg: "时长需在 1~3650 天之间" });
-    exp = addDays(durationDays);
+    dur = durationDays;
+    exp = "";
   } else {
     exp = parseExpiry(expiryRaw);
-    if (!exp) return json({ ok: false, msg: "到期时间格式或日期无效（YYYYMMDD，例如 20261231）" });
+    if (!exp) return json({ ok: false, msg: "请选卡密类型，或填写有效日期（YYYYMMDD）" });
   }
   const noteVal = (note || "").trim().slice(0, 64);
 
@@ -398,8 +424,8 @@ async function generateCards(env, appId, expiryRaw, qty, durationDays, note) {
   const insert = db.prepare(`
     WITH input(app_id, expiry_date, keys_json) AS (VALUES (?, ?, ?)),
          candidates(card_key) AS (SELECT value FROM input, json_each(keys_json))
-    INSERT INTO bindings (app_id, card_key, expiry_date, note)
-    SELECT app_id, card_key, expiry_date, ? FROM input CROSS JOIN candidates
+    INSERT INTO bindings (app_id, card_key, expiry_date, note, duration_days)
+    SELECT app_id, card_key, expiry_date, ?, ? FROM input CROSS JOIN candidates
      WHERE EXISTS (SELECT 1 FROM apps a WHERE a.app_id = input.app_id)
        AND NOT EXISTS (
          SELECT 1 FROM candidates c JOIN bindings b ON b.card_key = c.card_key
@@ -411,7 +437,7 @@ async function generateCards(env, appId, expiryRaw, qty, durationDays, note) {
     const candidates = new Set();
     for (let i = 0; i < qty * 2 && candidates.size < qty; i++) candidates.add(generateCardKey());
     if (candidates.size !== qty) continue;
-    const { results = [] } = await insert.bind(appId, exp, JSON.stringify([...candidates]), noteVal).all();
+    const { results = [] } = await insert.bind(appId, exp, JSON.stringify([...candidates]), noteVal, dur).all();
     if (results.length === qty) {
       const keys = results.map(row => row.card_key);
       return json({ ok: true, keys, msg: `成功生成 ${keys.length} 张卡密` });
@@ -431,7 +457,19 @@ async function setCardNote(env, appId, cardKey, note) {
 async function bulkCards(env, appId, op, keysJson) {
   if (!appId) return json({ ok: false, msg: "请先选择应用" });
   let keys;
-  try { keys = JSON.parse(keysJson || "[]"); } catch (e) { return json({ ok: false, msg: "卡密列表格式错误" }); }
+  try { keys = JSON.parse(keysJson || "[]"); } catch (e) { keys = []; }
+  if (op === "delete_expired") {
+    // 只删真正到期的：永久卡、未激活的时长卡都不动
+    const res2 = await DB(env).prepare(
+      `DELETE FROM bindings WHERE app_id = ?
+         AND COALESCE(duration_days, 0) >= 0
+         AND COALESCE(expiry_date, '') != '' AND expiry_date < ?
+         AND NOT (COALESCE(duration_days, 0) > 0 AND COALESCE(activated_at, '') = '')`
+    ).bind(appId, today()).run();
+    const changes2 = res2 && res2.meta ? Number(res2.meta.changes || 0) : 0;
+    return json({ ok: true, msg: `已清理 ${changes2} 张过期卡密`, changes: changes2 });
+  }
+  if (!Array.isArray(keys)) return json({ ok: false, msg: "卡密列表格式错误" });
   if (!Array.isArray(keys) || keys.length === 0) return json({ ok: false, msg: "没有选中卡密" });
   if (keys.length > 500) return json({ ok: false, msg: "一次最多处理 500 张" });
   const sel = "SELECT value FROM json_each(?)";
@@ -528,7 +566,7 @@ async function checkTokenHash(env, tokenHash) {
 
 /* ============================== 入口 ============================== */
 
-const BUILD_VERSION = "v10-features";
+const BUILD_VERSION = "v11-cardtypes";
 
 /*
  * 出错时也返回 HTTP 200，只把错误放进 JSON body：旧的 PHP 后端一直是这个行为，
