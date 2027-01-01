@@ -293,7 +293,8 @@ console.log("\n[11] 时长生成 / 备注 / 批量 / 日志");
   const p2 = n => String(n).padStart(2, "0");
   const exp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
   let l = await admin({ act: "cards", app_id });
-  check("到期日 = 今天 + 30", l.cards.length === 3 && l.cards.every(c => c.expiry_date === exp));
+  check("时长卡激活前到期日为空（激活后起算）",
+        l.cards.length === 3 && l.cards.every(c => c.duration_days === 30 && c.expiry_date === ""));
   check("备注写入", l.cards.every(c => c.note === "批次A"));
   const byNote = await admin({ act: "cards", app_id, keyword: "批次A" });
   check("按备注搜到", byNote.cards.length === 3);
@@ -320,6 +321,51 @@ console.log("\n[11] 时长生成 / 备注 / 批量 / 日志");
   check("日志含失败原因", logs.logs.some(x => x.message === "卡密不存在"));
   const byCard = await admin({ act: "logs", app_id, card_key: "NOPE000000" });
   check("按卡密查日志", byCard.logs.length === 1 && byCard.logs[0].device_id === "LOG-DEV");
+}
+
+console.log("\n[12] 卡密类型与激活起算");
+{
+  const admin = async params => j(await onRequestPost({ request: adminReq({ token: global.TOKEN, ...params }), env }));
+  const verify = async (app_id, card_key, device_id) =>
+    j(await onRequestPost({ request: clientReq("/api/verify", { app_id, card_key, device_id }), env }));
+  const app = await admin({ act: "create_app", app_name: "卡密类型测试" });
+  const app_id = app.app_id;
+  const tomorrow = (() => { const d = new Date(); d.setDate(d.getDate() + 1);
+    const p2 = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`; })();
+
+  const day = await admin({ act: "generate_cards", app_id, card_type: "day", quantity: 1, note: "天卡" });
+  check("生成天卡", day.ok === true && day.keys.length === 1);
+  let l = await admin({ act: "cards", app_id });
+  let c = l.cards[0];
+  check("时长卡激活前没有到期日", c.duration_days === 1 && c.expiry_date === "" && c.activated_at === "");
+  const v1 = await verify(app_id, day.keys[0], "TYPE-DEV");
+  check("天卡首次验证即激活", v1.status === "success" && v1.expiry_date === tomorrow,
+        JSON.stringify(v1));
+  l = await admin({ act: "cards", app_id });
+  c = l.cards[0];
+  check("激活时间已记录", (c.activated_at || "").length > 0);
+  const v2 = await verify(app_id, day.keys[0], "TYPE-DEV");
+  check("同设备再次验证通过", v2.status === "success");
+
+  const perm = await admin({ act: "generate_cards", app_id, card_type: "permanent", quantity: 1 });
+  check("生成永久卡", perm.ok === true);
+  l = await admin({ act: "cards", app_id, keyword: perm.keys[0] });
+  c = l.cards[0];
+  check("永久卡标记正确", c.duration_days === -1 && c.expiry_date === "9999-12-31");
+
+  // 过期清理：日期卡（已过期）应删；未激活的时长卡不动
+  const old = await admin({ act: "generate_cards", app_id, expiry_date: "20200101", quantity: 2 });
+  check("生成已过期日期卡", old.ok === true);
+  const keep = await admin({ act: "generate_cards", app_id, card_type: "month", quantity: 1 });
+  check("生成未激活月卡", keep.ok === true);
+  const del = await admin({ act: "bulk_cards", app_id, op: "delete_expired", keys: "[]" });
+  check("一键清理过期卡密", del.ok === true, JSON.stringify(del));
+  l = await admin({ act: "cards", app_id });
+  const keysLeft = l.cards.map(x => x.card_key);
+  check("过期日期卡已删除", old.keys.every(k => !keysLeft.includes(k)));
+  check("未激活的时长卡保留", keysLeft.includes(keep.keys[0]) && keysLeft.includes(day.keys[0]));
+  check("永久卡保留", keysLeft.includes(perm.keys[0]));
 }
 
 console.log(`\n===== D1 结果: ${pass} 通过, ${fail} 失败 =====`);
