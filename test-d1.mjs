@@ -282,5 +282,45 @@ console.log("\n[10] /api/check 响应签名");
   check("未取密钥的应用不签名（兼容旧客户端）", unsigned.status === "ok" && unsigned.sig === undefined);
 }
 
+console.log("\n[11] 时长生成 / 备注 / 批量 / 日志");
+{
+  const admin = async params => j(await onRequestPost({ request: adminReq({ token: global.TOKEN, ...params }), env }));
+  const app = await admin({ act: "create_app", app_name: "功能测试" });
+  const app_id = app.app_id;
+  const dur = await admin({ act: "generate_cards", app_id, duration_days: 30, quantity: 3, note: "批次A" });
+  check("按时长生成 3 张", dur.ok === true && dur.keys.length === 3);
+  const d = new Date(); d.setDate(d.getDate() + 30);
+  const p2 = n => String(n).padStart(2, "0");
+  const exp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  let l = await admin({ act: "cards", app_id });
+  check("到期日 = 今天 + 30", l.cards.length === 3 && l.cards.every(c => c.expiry_date === exp));
+  check("备注写入", l.cards.every(c => c.note === "批次A"));
+  const byNote = await admin({ act: "cards", app_id, keyword: "批次A" });
+  check("按备注搜到", byNote.cards.length === 3);
+  const note2 = await admin({ act: "set_card_note", app_id, card_key: dur.keys[0], note: "客户甲" });
+  check("改单张备注", note2.ok === true && note2.note === "客户甲");
+
+  const keys = dur.keys;
+  check("批量封禁", (await admin({ act: "bulk_cards", app_id, op: "ban", keys: JSON.stringify(keys.slice(0, 2)) })).ok === true);
+  l = await admin({ act: "cards", app_id });
+  check("封禁状态生效", l.cards.filter(c => keys.slice(0, 2).includes(c.card_key)).every(c => c.banned === 1));
+  check("批量解封", (await admin({ act: "bulk_cards", app_id, op: "unban", keys: JSON.stringify(keys.slice(0, 2)) })).ok === true);
+  await j(await onRequestPost({ request: clientReq("/api/verify", { app_id, card_key: keys[1], device_id: "BULK-DEV" }), env }));
+  check("批量解绑", (await admin({ act: "bulk_cards", app_id, op: "unbind", keys: JSON.stringify([keys[1]]) })).ok === true);
+  l = await admin({ act: "cards", app_id });
+  check("解绑后设备清空", l.cards.find(c => c.card_key === keys[1]).device_id === "");
+  check("批量删除", (await admin({ act: "bulk_cards", app_id, op: "delete", keys: JSON.stringify([keys[2]]) })).ok === true);
+  l = await admin({ act: "cards", app_id });
+  check("删除后只剩 2 张", l.cards.length === 2);
+  check("未知批量操作被拒", (await admin({ act: "bulk_cards", app_id, op: "nuke", keys: "[]" })).ok === false);
+
+  await j(await onRequestPost({ request: clientReq("/api/verify", { app_id, card_key: "NOPE000000", device_id: "LOG-DEV" }), env }));
+  const logs = await admin({ act: "logs", app_id, limit: 20 });
+  check("验证日志有记录", logs.ok === true && logs.logs.length >= 2);
+  check("日志含失败原因", logs.logs.some(x => x.message === "卡密不存在"));
+  const byCard = await admin({ act: "logs", app_id, card_key: "NOPE000000" });
+  check("按卡密查日志", byCard.logs.length === 1 && byCard.logs[0].device_id === "LOG-DEV");
+}
+
 console.log(`\n===== D1 结果: ${pass} 通过, ${fail} 失败 =====`);
 process.exit(fail ? 1 : 0);
