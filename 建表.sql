@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS apps (
   sig_md5 TEXT DEFAULT '',
   sig_sha1 TEXT DEFAULT '',
   sig_sha256 TEXT DEFAULT '',
+  secret TEXT DEFAULT '',
   created_at TEXT DEFAULT (datetime('now'))
 );
 
