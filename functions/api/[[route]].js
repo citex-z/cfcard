@@ -21,6 +21,18 @@ import { md5 } from "../lib/md5.js";
 const DB = env => env.DB;
 const TOKEN_TTL = 86400 * 30;
 
+/** 严格校验 YYYYMMDD，避免 SQLite 保存不存在的日期（如 20261399）。 */
+function parseExpiry(raw) {
+  const digits = String(raw || "").replace(/-/g, "");
+  if (!/^\d{8}$/.test(digits)) return null;
+  const year = Number(digits.slice(0, 4));
+  const month = Number(digits.slice(4, 6));
+  const day = Number(digits.slice(6, 8));
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;
+  return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+}
+
 /* ---------- 建表（幂等，首次请求自动建） ---------- */
 let schemaReady = false;
 async function ensureSchema(env) {
@@ -31,6 +43,12 @@ async function ensureSchema(env) {
     await DB(env).prepare("SELECT 1 FROM admin LIMIT 1").first();
   } catch (e) {
     throw new Error("数据库表尚未创建，请先在 D1 控制台执行 建表.sql（原始错误：" + (e.message || e) + "）");
+  }
+  // 老库补 secret 列（幂等）：用于 /api/check 响应签名
+  try {
+    await DB(env).prepare("SELECT secret FROM apps LIMIT 1").first();
+  } catch (e) {
+    try { await DB(env).prepare("ALTER TABLE apps ADD COLUMN secret TEXT DEFAULT ''").run(); } catch (e2) { }
   }
   schemaReady = true;
 }
@@ -115,17 +133,18 @@ async function handleCheck(request, env) {
   const sig_cert = form.get("sig_cert") || "";
   if (!app_id) return json({ status: "ok" });
 
-  const app = await DB(env).prepare("SELECT sig_md5, sig_sha1, sig_sha256 FROM apps WHERE app_id = ?").bind(app_id).first();
+  const app = await DB(env).prepare("SELECT sig_md5, sig_sha1, sig_sha256, secret FROM apps WHERE app_id = ?").bind(app_id).first();
   if (!app) return json({ status: "ok" });
-  if (!(app.sig_md5 || app.sig_sha1 || app.sig_sha256)) return json({ status: "ok" });
-  if (!sig_cert) return json({ status: "ok" });   // 取不到证书时放行，不能误判成破解
+  const ok = () => signedOk(app, app_id);
+  if (!(app.sig_md5 || app.sig_sha1 || app.sig_sha256)) return ok();
+  if (!sig_cert) return ok();   // 取不到证书时放行，不能误判成破解
 
   const b64 = sig_cert.replace(/-/g, "+").replace(/_/g, "/");
   let certBytes;
   try {
     certBytes = Uint8Array.from(atob(b64.padEnd(Math.ceil(b64.length / 4) * 4, "=")), c => c.charCodeAt(0));
   } catch (e) {
-    return json({ status: "ok" });   // 非法 base64 同理：放行而不是 500
+    return ok();   // 非法 base64 同理：放行而不是 500
   }
   const md5fp = await md5Hex(certBytes);
   const sha1 = await digestHex("SHA-1", certBytes);
@@ -135,7 +154,7 @@ async function handleCheck(request, env) {
   for (const [stored, computed] of [[app.sig_md5, md5fp], [app.sig_sha1, sha1], [app.sig_sha256, sha256]]) {
     if (stored && norm(stored) !== norm(computed)) return json({ status: "crack", message: "请勿破解" });
   }
-  return json({ status: "ok" });
+  return ok();
 }
 
 async function handleNotice(request, env) {
@@ -188,6 +207,7 @@ async function handleAdmin(request, env) {
     case "unban_app": return await setAppStatus(env, get("app_id"), 1);
     case "delete_app": return await deleteApp(env, get("app_id"));
     case "set_notice": return await setNotice(env, get("app_id"), get("notice"));
+    case "app_secret": return await appSecret(env, get("app_id"));
     case "set_signature": return await setSignature(env, get("app_id"), get("sig_md5"), get("sig_sha1"), get("sig_sha256"));
 
     case "cards": return await listCards(env, get("app_id"), get("keyword"), parseInt(get("limit") || "200", 10));
@@ -244,14 +264,19 @@ async function listApps(env) {
 
 async function createApp(env, name) {
   if (!name) return json({ ok: false, msg: "应用名不能为空" });
-  // 一次性取出现有 app_id 做内存判重，避免逐条 SELECT 往返
-  const existing = new Set(
-    ((await DB(env).prepare("SELECT app_id FROM apps").all()).results || []).map(r => r.app_id)
-  );
-  let appId = generateAppId();
-  for (let i = 0; i < 20 && existing.has(appId); i++) appId = generateAppId();
-  await DB(env).prepare("INSERT INTO apps (app_id, app_name) VALUES (?, ?)").bind(appId, name).run();
-  return json({ ok: true, app_id: appId, app_name: name, msg: "应用创建成功" });
+  // 直接 INSERT，只有极低概率的随机 ID 碰撞才重试；避免应用越多每次创建都全表扫描。
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const appId = generateAppId();
+    try {
+      await DB(env).prepare("INSERT INTO apps (app_id, app_name) VALUES (?, ?)").bind(appId, name).run();
+      return json({ ok: true, app_id: appId, app_name: name, msg: "应用创建成功" });
+    } catch (e) {
+      // 主键冲突才重试，其他数据库错误必须抛给统一错误处理。
+      const text = String(e?.message || e);
+      if (!/unique|constraint|primary key/i.test(text)) throw e;
+    }
+  }
+  return json({ ok: false, msg: "应用ID生成冲突，请重试" });
 }
 
 async function setAppStatus(env, appId, status) {
@@ -306,9 +331,8 @@ async function generateCards(env, appId, expiryRaw, qty) {
   if (!(await DB(env).prepare("SELECT 1 FROM apps WHERE app_id = ?").bind(appId).first()))
     return json({ ok: false, msg: "应用不存在" });
   if (!(qty > 0 && qty <= 100)) return json({ ok: false, msg: "生成数量需在 1~100 之间" });
-  const digits = expiryRaw.replace(/-/g, "");
-  if (!/^\d{8}$/.test(digits)) return json({ ok: false, msg: "到期时间格式应为 YYYYMMDD（例如 20261231）" });
-  const exp = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+  const exp = parseExpiry(expiryRaw);
+  if (!exp) return json({ ok: false, msg: "到期时间格式或日期无效（YYYYMMDD，例如 20261231）" });
 
   // 三个绑定参数；整批无冲突时才写入，不把历史卡密拉回应用层。
   const db = DB(env);
@@ -356,9 +380,8 @@ async function deleteCard(env, appId, cardKey) {
 }
 
 async function updateExpiry(env, appId, cardKey, newExpiry) {
-  const digits = (newExpiry || "").replace(/-/g, "");
-  if (!cardKey || !/^\d{8}$/.test(digits)) return json({ ok: false, msg: "参数不完整或日期格式不对（YYYYMMDD）" });
-  const date = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+  const date = parseExpiry(newExpiry);
+  if (!cardKey || !date) return json({ ok: false, msg: "参数不完整或日期格式无效（YYYYMMDD）" });
   await DB(env).prepare("UPDATE bindings SET expiry_date = ? WHERE card_key = ? AND app_id = ?").bind(date, cardKey, appId).run();
   return json({ ok: true, msg: `到期时间已修改为 ${date}` });
 }
@@ -402,7 +425,7 @@ async function checkTokenHash(env, tokenHash) {
 
 /* ============================== 入口 ============================== */
 
-const BUILD_VERSION = "v8-heartbeat";
+const BUILD_VERSION = "v9-signed";
 
 /*
  * 出错时也返回 HTTP 200，只把错误放进 JSON body：旧的 PHP 后端一直是这个行为，
@@ -437,6 +460,33 @@ export async function onRequestGet({ request, env }) {
 
 /* ============================== 杂项 ============================== */
 
+/**
+ * /api/check 的 ok 响应带上 HMAC 签名：注入器在注入时把同一密钥写进产物，
+ * 守卫校验签名。这样把配置指向自己的假服务器、直接回 {"status":"ok"} 就不管用了。
+ * 应用没配密钥时维持旧行为（不签名），旧产物照常能用。
+ */
+async function signedOk(app, appId) {
+  if (!app || !app.secret) return json({ status: "ok" });
+  const ts = Math.floor(Date.now() / 1000);
+  return json({ status: "ok", ts, sig: await hmacHex(app.secret, "ok|" + ts + "|" + appId) });
+}
+async function hmacHex(secret, msg) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const raw = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(msg));
+  return [...new Uint8Array(raw)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+async function appSecret(env, appId) {
+  if (!appId) return json({ ok: false, msg: "请选择应用" });
+  const app = await DB(env).prepare("SELECT secret FROM apps WHERE app_id = ?").bind(appId).first();
+  if (!app) return json({ ok: false, msg: "应用不存在" });
+  let secret = app.secret || "";
+  if (!secret) {
+    secret = randomToken(16);
+    await DB(env).prepare("UPDATE apps SET secret = ? WHERE app_id = ?").bind(secret, appId).run();
+  }
+  return json({ ok: true, secret });
+}
 async function digestHex(algo, bytes) {
   const buf = await crypto.subtle.digest(algo, bytes);
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
