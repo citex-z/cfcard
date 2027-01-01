@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS bindings (
   banned INTEGER DEFAULT 0,
   expiry_date TEXT NOT NULL,
   note TEXT DEFAULT '',
+  duration_days INTEGER DEFAULT 0,
+  activated_at TEXT DEFAULT '',
   created_at TEXT DEFAULT (datetime('now'))
 );
 
