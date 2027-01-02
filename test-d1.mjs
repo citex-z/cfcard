@@ -368,5 +368,30 @@ console.log("\n[12] 卡密类型与激活起算");
   check("永久卡保留", keysLeft.includes(perm.keys[0]));
 }
 
+console.log("\n[13] 验证输入归一化与剩余天数");
+{
+  const admin = async params => j(await onRequestPost({ request: adminReq({ token: global.TOKEN, ...params }), env }));
+  const verify = async (app_id, card_key, device_id) =>
+    j(await onRequestPost({ request: clientReq("/api/verify", { app_id, card_key, device_id }), env }));
+  const app = await admin({ act: "create_app", app_name: "归一化测试" });
+  const app_id = app.app_id;
+  const g = await admin({ act: "generate_cards", app_id, card_type: "day", quantity: 1 });
+  const key = g.keys[0];
+  check("大小写/空格/横线都能识别",
+        (await verify(app_id, key.toLowerCase(), "NORM-A")).status === "success");
+  // 换成已绑定设备后再试带横线的写法
+  check("带横线写法仍能命中同一张卡",
+        (await verify(app_id, " " + key.slice(0, 3) + "-" + key.slice(3) + " ", "NORM-A")).status === "success");
+  const r = await verify(app_id, key, "NORM-A");
+  check("成功响应带剩余天数", r.status === "success" && r.days_left === 1, JSON.stringify(r));
+  const perm = await admin({ act: "generate_cards", app_id, card_type: "permanent", quantity: 1 });
+  const rp = await verify(app_id, perm.keys[0], "NORM-B");
+  check("永久卡剩余天数为 -1", rp.status === "success" && rp.days_left === -1, JSON.stringify(rp));
+  const g2 = await admin({ act: "generate_cards", app_id, card_type: "day", quantity: 1 });
+  check("超长设备号可正常绑定", (await verify(app_id, g2.keys[0], "D".repeat(300))).status === "success");
+  const l4 = await admin({ act: "cards", app_id, keyword: g2.keys[0] });
+  check("设备号入库前已截到 128 字", (l4.cards[0].device_id || "").length === 128);
+}
+
 console.log(`\n===== D1 结果: ${pass} 通过, ${fail} 失败 =====`);
 process.exit(fail ? 1 : 0);
