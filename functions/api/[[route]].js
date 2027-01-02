@@ -33,6 +33,21 @@ function parseExpiry(raw) {
   return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
 }
 
+/** 两个 YYYY-MM-DD 相差的天数（to - from）。 */
+function daysBetween(from, to) {
+  const a = Date.parse(from + "T00:00:00Z"), b = Date.parse(to + "T00:00:00Z");
+  if (isNaN(a) || isNaN(b)) return null;
+  return Math.round((b - a) / 86400000);
+}
+
+/** 剩余天数：永久 -1，未激活/无到期日 null。 */
+function daysLeft(expiry, dur) {
+  if (dur < 0) return -1;
+  if (!expiry) return null;
+  const d = daysBetween(today(), expiry);
+  return d == null ? null : Math.max(0, d);
+}
+
 /** 今天往后 N 天的 YYYY-MM-DD（与 today() 同一时区口径）。 */
 function addDays(days) {
   const d = new Date();
@@ -106,9 +121,12 @@ async function handleVerify(request, env, allowBind = true) {
   await ensureSchema(env);
   const form = await formOf(request);
   if (!form) return json({ status: "error", message: "请求格式错误" });
-  const app_id = (form.get("app_id") || "").trim();
-  const card_key = (form.get("card_key") || "").trim();
-  const device_id = (form.get("device_id") || "").trim();
+  // 输入归一化：卡密只可能是大写字母数字，用户常带空格/横线/小写，统一处理；
+  // 设备号去空白并限长，防超长串写库。
+  const app_id = (form.get("app_id") || "").trim().toUpperCase();
+  const card_key = (form.get("card_key") || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase();
+  const device_id = (form.get("device_id") || "").trim().slice(0, 128);
+  if (card_key.length > 64) return json({ status: "error", message: "卡密格式不正确" });
 
   let out = await verifyCore(env, app_id, card_key, device_id, allowBind);
   await logVerify(env, request, app_id, card_key, device_id, out.status, out.message || "");
@@ -157,7 +175,8 @@ async function verifyCore(env, app_id, card_key, device_id, allowBind) {
          AND EXISTS (SELECT 1 FROM apps WHERE app_id = bindings.app_id AND COALESCE(status, 1) != 0)
        RETURNING expiry_date, activated_at
     `).bind(device_id, nowIso(), nowIso(), dur, addDays(dur > 0 ? dur : 0), card.id, app_id, card_key, date).first();
-    if (bound) return { status: "success", message: "卡密绑定成功", expiry_date: bound.expiry_date, activated_at: bound.activated_at };
+    if (bound) return { status: "success", message: "卡密绑定成功", expiry_date: bound.expiry_date,
+        activated_at: bound.activated_at, days_left: daysLeft(bound.expiry_date, dur) };
     card = await readState();
     error = statusError(card);
     if (error) return { status: "error", message: error };
@@ -165,7 +184,8 @@ async function verifyCore(env, app_id, card_key, device_id, allowBind) {
   }
   if (card.device_id === device_id) {
     return { status: "success", message: "验证成功", expiry_date: card.expiry_date,
-             activated_at: card.activated_at };
+             activated_at: card.activated_at,
+             days_left: daysLeft(card.expiry_date, Number(card.duration_days || 0)) };
   }
   return { status: "error", message: "该卡密已绑定到其他设备" };
 }
@@ -566,7 +586,7 @@ async function checkTokenHash(env, tokenHash) {
 
 /* ============================== 入口 ============================== */
 
-const BUILD_VERSION = "v11-cardtypes";
+const BUILD_VERSION = "v12-verify";
 
 /*
  * 出错时也返回 HTTP 200，只把错误放进 JSON body：旧的 PHP 后端一直是这个行为，
